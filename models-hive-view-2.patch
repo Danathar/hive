@@ -1,0 +1,900 @@
+diff --git a/dashboard/openapi.json b/dashboard/openapi.json
+index d4a9da9cae..8958a61df2 100644
+--- a/dashboard/openapi.json
++++ b/dashboard/openapi.json
+@@ -8722,6 +8722,29 @@
+               ],
+               "default": "7d"
+             }
++          },
++          {
++            "name": "filter",
++            "in": "query",
++            "required": false,
++            "schema": {
++              "type": "string",
++              "enum": [
++                "all",
++                "contributor",
++                "hive"
++              ],
++              "default": "all"
++            }
++          },
++          {
++            "name": "agent",
++            "in": "query",
++            "required": false,
++            "schema": {
++              "type": "string"
++            },
++            "description": "With filter=hive: only this hive agent's PRs."
+           }
+         ],
+         "responses": {
+@@ -25666,6 +25689,15 @@
+               "default": "all"
+             }
+           },
++          {
++            "name": "agent",
++            "in": "query",
++            "required": false,
++            "schema": {
++              "type": "string"
++            },
++            "description": "With filter=hive: only this hive agent's PRs."
++          },
+           {
+             "name": "min_merged_prs",
+             "in": "query",
+diff --git a/docs/model-rankings.md b/docs/model-rankings.md
+index 2034367bcc..4fffc563d5 100644
+--- a/docs/model-rankings.md
++++ b/docs/model-rankings.md
+@@ -30,7 +30,7 @@ verdict of its own, so a broken setup stays visible without splitting the
+ ranking. Models that name no concrete model (`unknown`,
+ `model-source-unknown`, `router-alias-unresolved`, `none`) are one
+ **model not recorded** line, always Not enough data. The verdict depends
+-on the window only: the summary ignores `sort`, `failures`, `rank_by`,
++on the window and on [whose work](#whose-work) is counted: the summary ignores `sort`, `failures`, `rank_by`,
+ `half_life` and the sample overrides, and uses the hive's saved minimum
+ sample and model-attributable failures.
+ 
+@@ -159,6 +159,24 @@ Operations > Most effective models show
+ it on the row in the verdict's color, above `numbers`, which is the `reason`
+ without the clauses that line already says.
+ 
++### Whose work
++
++**All work**, **Hive agents** and **Contributor relays** pick the pull
++requests that are counted, on both pages, in the table and in the verdicts
++(`filter=all|hive|contributor`; MCP `pr_models_read` and
++`effective_models_read` take the same `filter`).
++
++- **Hive agents** (`filter=hive`) is the view for choosing a model for the
++  hive's own agents. It counts a PR only when the hive's own record says one of
++  its agents opened it, so models are compared on the hive's own work. PRs that
++  people or relays opened without a recorded run are not counted. `agent=<name>`,
++  the agent list on the dashboard card, narrows it to one agent. The agents
++  share one GitHub account, so the one-contributor rule does not apply here.
++- **Contributor relays** (`filter=contributor`) counts PRs a verified
++  contributor run produced, with those runs.
++
++A PR that is neither is counted under All work only.
++
+ ### Same contributor, different models
+ 
+ The verdicts compare rows made by different people on different work. The
+diff --git a/src/docs/admin-mcp.md b/src/docs/admin-mcp.md
+index c98a4e0552..354a04cf1b 100644
+--- a/src/docs/admin-mcp.md
++++ b/src/docs/admin-mcp.md
+@@ -499,20 +499,17 @@ capped at 256 KiB.
+    Arguments:
+    - `window` is `7d` (default), `30d` or `all`.
+    - `days` is 0-365 (default 7), and 0 reads every recorded run.
+-   - `filter` (`effective_models_read` only) is `all` (default), `hive` or
++   - `filter` (`pr_models_read`, both views, and `effective_models_read`) is `all` (default), `hive` or
+      `contributor`, the panel's All work / Hive agents / Contributor relays
+      chips:
+      - `hive` keeps the PRs the hive's own agents opened, which have no
+-       contributor runs;
++       contributor runs; `agent` keeps one of those agents;
+      - `contributor` keeps only the PRs a verified contributor run produced.
+-
+-     `pr_models_read` always reads `all`, which joins contributor run stats to
+-     every PR of a model.
+    - `view` (`pr_models_read` only) is `detailed` (default, the full card
+      payload) or `summary`: the verdict summary the Governor card shows by
+      default, one row per model and setup with a Good / Mixed / Poor / Not
+      enough data verdict, a one-line reason and at most five numbers. It
+-     depends on the window only and is the same answer as the dashboard card
++     depends on `window`, `filter` and `agent` only and is the same answer as the dashboard card
+      and Operations > Most effective models (`docs/model-rankings.md`,
+      "Verdicts"). `limit` and `offset` then page `rows`.
+ 
+diff --git a/src/docs/model-rankings.md b/src/docs/model-rankings.md
+index 0a1d2c87b6..62db56cfb8 100644
+--- a/src/docs/model-rankings.md
++++ b/src/docs/model-rankings.md
+@@ -28,7 +28,9 @@ verdict of its own, so a broken setup stays visible without splitting the
+ ranking. Models that name no concrete model (`unknown`,
+ `model-source-unknown`, `router-alias-unresolved`, `none`) are one
+ **model not recorded** line, always Not enough data. The verdict depends
+-on the window only: the summary ignores `sort`, `failures`, `rank_by`,
++on the window and on whose work is counted (`filter=all|hive|contributor`, and
++`agent=<name>` with `hive`; see "Whose work" in the repository's
++`docs/model-rankings.md`): the summary ignores `sort`, `failures`, `rank_by`,
+ `half_life` and the sample overrides, and uses the hive's saved minimum
+ sample and model-attributable failures.
+ 
+diff --git a/src/pkg/adminmcp/adminmcp.go b/src/pkg/adminmcp/adminmcp.go
+index e3d60ff81f..398001bc95 100644
+--- a/src/pkg/adminmcp/adminmcp.go
++++ b/src/pkg/adminmcp/adminmcp.go
+@@ -406,7 +406,7 @@ func toolDefs(writesEnabled bool, unavailableReason string) []map[string]any {
+ 		{ToolSpendRead, spendReadDescription},
+ 		{ToolMergedPRsRead, mergedPRsReadDescription},
+ 		{ToolLaunchCostRead, launchCostReadDescription},
+-		{ToolPRModelsRead, prModelsReadDescription},
++		{ToolPRModelsRead, prModelsReadDescription + prModelsSourceDescription},
+ 		{ToolContributorModelStatsRead, contributorModelStatsReadDescription},
+ 		{ToolEffectiveModelsRead, effectiveModelsReadDescription},
+ 		{ToolContributorOutcomesRead, contributorOutcomesReadDescription},
+diff --git a/src/pkg/adminmcp/tools_model_effectiveness.go b/src/pkg/adminmcp/tools_model_effectiveness.go
+index 70aea542c8..c8be40c1f7 100644
+--- a/src/pkg/adminmcp/tools_model_effectiveness.go
++++ b/src/pkg/adminmcp/tools_model_effectiveness.go
+@@ -61,6 +61,8 @@ var effectiveModelsFilters = []string{"all", "hive", "contributor"}
+ 
+ const prModelsReadDescription = "Read Governor → \"PRs by model\" through GET /api/governor/pr-models, the endpoint the dashboard card reads. window is 7d (default), 30d or all. Returns window, min_merged_prs, total, unknown, and buckets: one per canonical model with prs, merged, closed_unmerged, open, rework (first-pass merge rate, review rounds, fix attempts, follow-up commits, median time to merge), effectiveness (rank, eligible, score, runs, verified-PR run rate, failure rate, nothing-to-ship rate, the no-PR run split and rework_runs, rework_pushed_runs, rework_no_push_runs) and per-agent counts (agents); buckets are the model-only rollup (model_rollup: \"model_only\"), mixing every run configuration of a model, and each bucket's configurations splits its PRs by run configuration (config_id, a readable configuration line naming backend, executor, prewalk planner and advisor with each effort, mode solo/prewalk/advisor/prewalk+advisor/unreported (the relay did not report prewalk/advisor)/unknown, legacy, counts, rework and effectiveness joined to runs of that configuration only). Also most_reworked (up to ten PRs) and fixer_queue. view=summary returns instead the verdict summary the card shows by default (#22628): rule, baseline, baseline_first_pass, baseline_interval, baseline_first_pass_interval, baseline_counts (the pooled counts behind the baseline; a run factor resting on fewer than min_rate_denominator runs is left out, #24701), baseline_unavailable (the baseline low bound is 0, so no row is good), min_merged_prs, columns (the summary numbers with data in the window), counts per verdict, and rows, one per canonical model whatever harness, effort or setup produced it (every unknown or placeholder model is one \"model not recorded\" line), each with breakdown (its run configurations with prs, merged_prs and merge_rate, unranked), grouped good, mixed, poor, not_enough_data, each with verdict_why (the rule that decided the verdict: code good, mixed_overlap, mixed_concentrated, poor, not_enough_data or baseline_unavailable, codes, a plain-language text, the data behind it and the numbers compared, #24950), reason (a summary of its numbers), prs, merged_prs, decided_prs, merge_rate, first_pass_rate, median_time_to_merge_minutes, cost_per_merged_pr_usd when known, runs, score_interval, baseline_interval (the row's own baseline: the other models' PRs in the repos it worked in, weighted by its share of PRs in each, under baseline_scope repo) and contributors, top_contributor_share and concentrated (a row resting on one contributor, or mostly on one, says so in its reason and is never good); contributor_comparison puts side by side the models of each contributor who used more than one, numbered, never named; it depends on the window only, and matches the dashboard and Operations → Most effective models exactly. limit caps the buckets rows and offset skips rows; a capped answer says so in _admin_mcp and gives next_offset. No cost: use spend_read for spend by model. Run stats here join contributor runs to every PR of a model; effective_models_read splits hive-agent PRs from contributor PRs. Read-only."
+ 
++const prModelsSourceDescription = " filter and agent narrow both views, the verdict summary included: filter=hive counts only PRs the hive's own agents opened (per the hive's own record of them) and adds agents, and agent=<name> keeps one of them."
++
+ const contributorModelStatsReadDescription = "Read the contributor run stats by model through GET /api/contribute/run-stats/models: per model, runs, verified_pr_share (runs that ended in a verified PR) and failure_rate, over window_days. models is the model-only rollup (model_rollup: \"model_only\"); configurations splits the same runs by run configuration, each run in one row, with config_id, a readable configuration line, mode, legacy, run_config and role_usage (per role: used, not_observed, off, unknown). Records without configuration metadata are legacy/unknown, never solo. days is 0-365 (default 7); 0 reads every recorded run. Rows are sorted by model name. limit caps the models rows and offset skips rows; a capped answer says so in _admin_mcp and gives next_offset. Read-only."
+ 
+ const effectiveModelsReadDescription = "Read the Operations page's \"Most effective models\" table through GET /api/contribute/effective-models, the endpoint the panel reads. window is 7d (default), 30d or all. filter is all (default), hive (PRs the hive's own agents opened; these have no contributor runs, so run columns are empty) or contributor (only PRs a verified contributor run produced, with those runs). Returns window, filter, min_merged_prs, ranked (models with at least min_merged_prs merged PRs, best score first, with effectiveness_rank), insufficient (the rest) and coverage (closed_pr_lookback_days, closed_prs_partial, closed_prs_since, runs_since, runs_partial: how much history the window really covers; closed_prs_since is when the hive's stored PR history starts). Each row has model, backends, sources, runtime, score, prs, merged_prs, first-pass merges and rate, average review rounds and fix attempts, runs, verified-PR, failed and nothing-to-ship run counts and rates (nothing-to-ship counts the runs that gave up and the wrong_base runs, which wrong_base_runs also reports; no_work_needed_runs, needs_decision_runs and blocked_runs are reported apart and not charged), and rework (fix-pr) run counts: rework_runs, rework_pushed_runs and rework_no_push_runs (rework runs are not in runs; rework_no_push_runs counts only runs that missed a fix: they pushed nothing and the next rework run of the same PR pushed a fix within 24 hours; its share of rework_pushed_runs plus rework_no_push_runs scales the score by its own factor, once the two add up to 10). Those rows are the model-only rollup (model_rollup: \"model_only\"); configurations.ranked and configurations.insufficient rank run configurations on their own with the same score and sample rule, each row adding config_id, a readable configuration line, mode, legacy, executor, prewalk and advisor. ranked is returned whole; limit caps the insufficient rows and offset skips rows of it. Read-only."
+@@ -91,10 +93,14 @@ func ModelEffectivenessReadPath(tool string, args map[string]any) (string, error
+ 		if err != nil {
+ 			return "", err
+ 		}
++		source, err := modelsSourceQuery(args)
++		if err != nil {
++			return "", err
++		}
+ 		if view == prModelsViewSummary {
+-			return prModelsPath + "?window=" + window + "&view=" + prModelsViewSummary, nil
++			return prModelsPath + "?window=" + window + source + "&view=" + prModelsViewSummary, nil
+ 		}
+-		return prModelsPath + "?window=" + window + modelEffectivenessFilterQuery(args), nil
++		return prModelsPath + "?window=" + window + source + modelEffectivenessFilterQuery(args), nil
+ 	case ToolContributorModelStatsRead:
+ 		days, err := contributorModelStatsDaysArg(args)
+ 		if err != nil {
+@@ -110,7 +116,11 @@ func ModelEffectivenessReadPath(tool string, args map[string]any) (string, error
+ 		if err != nil {
+ 			return "", err
+ 		}
+-		return effectiveModelsPath + "?window=" + window + "&filter=" + filter + modelEffectivenessFilterQuery(args), nil
++		agent, err := modelsAgentQuery(args, filter)
++		if err != nil {
++			return "", err
++		}
++		return effectiveModelsPath + "?window=" + window + "&filter=" + filter + agent + modelEffectivenessFilterQuery(args), nil
+ 	case ToolContributorOutcomesRead:
+ 		window, err := prModelsWindowArg(args)
+ 		if err != nil {
+@@ -187,6 +197,38 @@ func effectiveModelsFilterArg(args map[string]any) (string, error) {
+ 	return "", fmt.Errorf("filter must be one of %s, got %q", strings.Join(effectiveModelsFilters, ", "), s)
+ }
+ 
++// modelsSourceQuery is pr_models_read's filter and agent; "all" adds nothing.
++func modelsSourceQuery(args map[string]any) (string, error) {
++	filter, err := effectiveModelsFilterArg(args)
++	if err != nil {
++		return "", err
++	}
++	agent, err := modelsAgentQuery(args, filter)
++	if err != nil || filter == defaultEffectiveModelsFilter {
++		return "", err
++	}
++	return "&filter=" + filter + agent, nil
++}
++
++// modelsAgentQuery is the agent argument, which needs filter=hive.
++func modelsAgentQuery(args map[string]any, filter string) (string, error) {
++	raw, ok := args["agent"]
++	if !ok || raw == nil {
++		return "", nil
++	}
++	agent, ok := raw.(string)
++	if !ok {
++		return "", fmt.Errorf("agent must be an agent name, got %v", raw)
++	}
++	if agent = strings.TrimSpace(agent); agent == "" {
++		return "", nil
++	}
++	if filter != "hive" {
++		return "", fmt.Errorf("agent needs filter=hive, got filter=%s", filter)
++	}
++	return "&agent=" + url.QueryEscape(agent), nil
++}
++
+ func contributorModelStatsDaysArg(args map[string]any) (int, error) {
+ 	bad := func(v any) error {
+ 		return fmt.Errorf("days must be a whole number from 0 to %d (0 reads every recorded run), got %v", maxContributorModelStatsDays, v)
+@@ -319,6 +361,8 @@ func modelEffectivenessFilterQuery(args map[string]any) string {
+ func prModelsReadSchema() map[string]any {
+ 	return map[string]any{
+ 		"window":          map[string]any{"type": "string", "enum": prModelsWindows, "description": "PRs opened in the last 7 days (7d, the default), the last 30 days (30d), or ever (all)."},
++		"filter":          map[string]any{"type": "string", "enum": effectiveModelsFilters, "description": "Whose work is counted, in both views: all (default); hive: only PRs the hive's own agents opened, so verdicts compare models on the hive's own work, with an agents list (agent, prs); contributor: only PRs a contributor run produced. The card's All work / Hive agents / Contributor relays buttons."},
++		"agent":           modelsAgentSchema(),
+ 		"view":            map[string]any{"type": "string", "enum": prModelsViews, "description": "detailed (default): the full card payload. summary: the verdict summary the card shows by default, one row per model with verdict (good, mixed, poor, not_enough_data), a one-line reason and at most five numbers; the same verdicts as the dashboard and Operations → Most effective models. limit and offset then page rows."},
+ 		"harness":         map[string]any{"type": "string", "description": "Optional harness name filter (e.g. claude, codex, omp, copilot)."},
+ 		"harness_version": map[string]any{"type": "string", "description": "Optional harness CLI version filter."},
+@@ -331,6 +375,10 @@ func prModelsReadSchema() map[string]any {
+ 	}
+ }
+ 
++func modelsAgentSchema() map[string]any {
++	return map[string]any{"type": "string", "description": "One hive agent by name (e.g. scanner); needs filter=hive."}
++}
++
+ func contributorModelStatsReadSchema() map[string]any {
+ 	return map[string]any{
+ 		"days":   map[string]any{"type": "integer", "minimum": 0, "maximum": maxContributorModelStatsDays, "description": fmt.Sprintf("Runs from the last N days, 0-%d (default %d); 0 reads every recorded run.", maxContributorModelStatsDays, defaultContributorModelStatsDays)},
+@@ -342,6 +390,7 @@ func contributorModelStatsReadSchema() map[string]any {
+ func effectiveModelsReadSchema() map[string]any {
+ 	return map[string]any{
+ 		"window":          map[string]any{"type": "string", "enum": prModelsWindows, "description": "PRs opened in the last 7 days (7d, the default), the last 30 days (30d), or ever (all)."},
++		"agent":           modelsAgentSchema(),
+ 		"filter":          map[string]any{"type": "string", "enum": effectiveModelsFilters, "description": "all (default): every attributed PR, with contributor run stats; hive: PRs the hive's own agents opened, no run stats; contributor: PRs a verified contributor run produced, with those runs. The Operations panel's All work / Hive agents / Contributor relays chips."},
+ 		"harness":         map[string]any{"type": "string", "description": "Optional harness name filter (e.g. claude, codex, omp, copilot)."},
+ 		"harness_version": map[string]any{"type": "string", "description": "Optional harness CLI version filter."},
+diff --git a/src/pkg/dashboard/api_governor_pr_models.go b/src/pkg/dashboard/api_governor_pr_models.go
+index b69f5884a9..7f51847d07 100644
+--- a/src/pkg/dashboard/api_governor_pr_models.go
++++ b/src/pkg/dashboard/api_governor_pr_models.go
+@@ -77,6 +77,7 @@ type governorPRModelsResponse struct {
+ 	SplitRows *governorPRModelSplitRows `json:"split_rows,omitempty"`
+ 	// Applied dimension filters and segmentation breakdowns (#24046).
+ 	effectiveModelsQueryFilter
++	modelStatsSource
+ 	Segments *effectiveModelsSegments `json:"segments,omitempty"`
+ }
+ 
+@@ -394,10 +395,10 @@ type governorPRModelAgentBucket struct {
+ 
+ func (s *Server) handleGovernorPRModels(w http.ResponseWriter, r *http.Request) {
+ 	w.Header().Set("Content-Type", "application/json")
+-	// The verdict summary (#22628): the window alone decides it, so the
+-	// dashboard, Operations and MCP read the same verdicts.
++	// The verdict summary (#22628): only the window and whose work is counted
++	// decide it, so the dashboard, Operations and MCP read the same verdicts.
+ 	if prModelsSummaryRequested(r.URL.Query()) {
+-		_ = json.NewEncoder(w).Encode(s.prModelsVerdictSummary(r.URL.Query().Get("window")))
++		_ = json.NewEncoder(w).Encode(s.prModelsVerdictSummary(r.URL.Query()))
+ 		return
+ 	}
+ 	resp, attributed, runs := s.buildGovernorPRModels(r.URL.Query())
+@@ -441,20 +442,25 @@ func (s *Server) buildGovernorPRModels(q url.Values) (governorPRModelsResponse,
+ 	attributed = enrichEffectiveModelPRs(attributed, runs, artifact, pauses, now)
+ 	// A superseded PR and its replacement count as one PR (#24969).
+ 	attributed, moved := foldGovernorPRModelSupersededChains(attributed, actionable.PRs.Items)
++	source := s.modelStatsSourceFor(q, runs)
++	moved, _ = source.apply(moved, nil, window, now)
++	source.Agents = nil
++	attributed, runs = source.apply(attributed, runs, window, now)
+ 	qf := parseEffectiveModelsQueryFilter(q)
+ 	attributed, runs = filterEffectiveModelPRsAndRuns(attributed, runs, qf)
+ 	moved, _ = filterEffectiveModelPRsAndRuns(moved, nil, qf)
+ 	resp := aggregateGovernorPRModels(attributed, window, now)
+ 	resp.effectiveModelsQueryFilter = qf
++	resp.modelStatsSource = source
+ 	resp.Coverage = cov
+ 	applyGovernorPRModelCloseReasons(&resp, attributed, governorPRModelsSupersededKeys(attributed, actionable.PRs.Items), now)
+ 	applyGovernorPRModelMovedPRs(&resp, moved, now)
+ 	resp.FixerQueue = s.governorFixerQueue()
+ 	resp.FailureAttribution = attribution
+-	effective, sample := rankEffectiveModels(resp, attributed, runs, effectiveModelsFilterAll, sample, attribution, opts)
++	effective, sample := rankEffectiveModels(resp, attributed, runs, source.Filter, sample, attribution, opts)
+ 	order := normalizeEffectiveModelsSort(q.Get("sort"))
+-	applyEffectiveModelsEvidence(&effective, collectEffectiveModelEvidence(attributed, runs, window, effectiveModelsFilterAll, now), order)
+-	resp.Segments = buildEffectiveModelsSegments(attributed, runs, window, effectiveModelsFilterAll, now)
++	applyEffectiveModelsEvidence(&effective, collectEffectiveModelEvidence(attributed, runs, window, source.Filter, now), order)
++	resp.Segments = buildEffectiveModelsSegments(attributed, runs, window, source.Filter, now)
+ 	resp.Sort, resp.ConcentrationThreshold = effective.Sort, effective.ConcentrationThreshold
+ 	applyGovernorPRModelEffectiveness(&resp, effective, sample.MinMergedPRs)
+ 	resp.effectiveModelsSampleReport = effective.effectiveModelsSampleReport
+@@ -466,9 +472,9 @@ func (s *Server) buildGovernorPRModels(q url.Values) (governorPRModelsResponse,
+ 	// /api/contribute/effective-models serves as executor_comparison, and
+ 	// the split view when ?group_by=model_effort_config (#22318).
+ 	resp.RankBy, resp.HalfLife, resp.GroupBy = opts.RankBy, effectiveModelsHalfLifeString(opts.HalfLife), opts.GroupBy
+-	resp.ConfigComparison = effectiveModelsConfigCompare(aggregateEffectiveConfigurations(attributed, runs, window, effectiveModelsFilterAll, sample, now, attribution), sample)
++	resp.ConfigComparison = effectiveModelsConfigCompare(aggregateEffectiveConfigurations(attributed, runs, window, source.Filter, sample, now, attribution), sample)
+ 	if opts.GroupBy == effectiveModelsGroupModelEffortConfig {
+-		ranked, insufficient := effectiveModelsSplitRows(attributed, runs, window, effectiveModelsFilterAll, sample, now, attribution, opts)
++		ranked, insufficient := effectiveModelsSplitRows(attributed, runs, window, source.Filter, sample, now, attribution, opts)
+ 		resp.SplitRows = &governorPRModelSplitRows{Ranked: ranked, Insufficient: insufficient}
+ 	}
+ 	launchCost, launchCostReady := s.launchCostSnapshotForPRModels()
+diff --git a/src/pkg/dashboard/api_governor_pr_models_summary.go b/src/pkg/dashboard/api_governor_pr_models_summary.go
+index 3f756de933..af68d9e646 100644
+--- a/src/pkg/dashboard/api_governor_pr_models_summary.go
++++ b/src/pkg/dashboard/api_governor_pr_models_summary.go
+@@ -24,7 +24,8 @@ import (
+ // effective models) and through MCP pr_models_read with view=summary, so the
+ // three surfaces always show the same verdicts, reasons and numbers.
+ //
+-// The summary depends on the window only: it ignores every ranking knob of
++// The summary depends on the window and on whose work is counted (?filter=
++// and ?agent=, model_stats_source.go) only: it ignores every ranking knob of
+ // the detailed view (sort, failures, rank_by, half_life, min_sample, ...)
+ // and uses the hive's saved minimum sample and model-attributable failures.
+ //
+@@ -103,6 +104,7 @@ const prModelVerdictRule = "Each model (every harness, effort and setup that ran
+ type governorPRModelsSummary struct {
+ 	Window string `json:"window"`
+ 	View   string `json:"view"`
++	modelStatsSource
+ 	// Rule is the verdict rule in plain words.
+ 	Rule string `json:"rule"`
+ 	// Baseline is the hive's pooled effectiveness; BaselineFirstPass is its
+@@ -728,13 +730,29 @@ func prModelSummaryDuration(minutes int) string {
+ 	}
+ }
+ 
+-// prModelsVerdictSummary builds the verdict summary for window, independent of
+-// any other request knob, so every surface that serves it agrees.
+-func (s *Server) prModelsVerdictSummary(window string) governorPRModelsSummary {
+-	window = normalizeGovernorPRModelsWindow(window)
+-	resp, prs, runs := s.buildGovernorPRModels(url.Values{"window": {window}})
++// prModelsVerdictSummary builds the verdict summary for q's window, filter and
++// agent, independent of any other request knob, so every surface that serves
++// it agrees.
++func (s *Server) prModelsVerdictSummary(q url.Values) governorPRModelsSummary {
++	window := normalizeGovernorPRModelsWindow(q.Get("window"))
++	resp, prs, runs := s.buildGovernorPRModels(url.Values{"window": {window}, "filter": {q.Get("filter")}, "agent": {q.Get("agent")}})
+ 	facts := collectPRModelSummaryFacts(prs, runs, window, time.Now())
+-	return buildGovernorPRModelsSummaryFacts(resp, facts, s.effectiveModelsSample())
++	sample := s.effectiveModelsSample()
++	hive := resp.Filter == effectiveModelsFilterHive
++	if hive {
++		// The hive's agents share one account and have no contributor runs.
++		facts.byContributor = nil
++		for _, row := range facts.rows {
++			row.contributors = nil
++		}
++		sample.MinRuns = 0
++	}
++	out := buildGovernorPRModelsSummaryFacts(resp, facts, sample)
++	out.modelStatsSource = resp.modelStatsSource
++	if hive {
++		out.Rule += modelStatsHiveRule
++	}
++	return out
+ }
+ 
+ // prModelsSummaryRequested reports whether the request asks for the summary
+diff --git a/src/pkg/dashboard/contribute_effective_models.go b/src/pkg/dashboard/contribute_effective_models.go
+index 1ef9f3ac4d..188406841e 100644
+--- a/src/pkg/dashboard/contribute_effective_models.go
++++ b/src/pkg/dashboard/contribute_effective_models.go
+@@ -179,6 +179,7 @@ type contributeEffectiveModelsResponse struct {
+ 	ConcentrationThreshold float64 `json:"concentration_threshold,omitempty"`
+ 	// Applied dimension filters and segmentation breakdowns (#24046).
+ 	effectiveModelsQueryFilter
++	modelStatsSource
+ 	Segments *effectiveModelsSegments `json:"segments,omitempty"`
+ }
+ 
+@@ -451,10 +452,10 @@ type effectiveRunStats struct {
+ 
+ func (s *Server) handleContributeEffectiveModels(w http.ResponseWriter, r *http.Request) {
+ 	// Operations → Most effective models reads the same verdict summary as
+-	// Governor → PRs by model (#22628): one builder, keyed on the window only.
++	// Governor → PRs by model (#22628): one builder, keyed on the window and filter.
+ 	if prModelsSummaryRequested(r.URL.Query()) {
+ 		w.Header().Set("Content-Type", "application/json")
+-		_ = json.NewEncoder(w).Encode(s.prModelsVerdictSummary(r.URL.Query().Get("window")))
++		_ = json.NewEncoder(w).Encode(s.prModelsVerdictSummary(r.URL.Query()))
+ 		return
+ 	}
+ 	window := normalizeGovernorPRModelsWindow(r.URL.Query().Get("window"))
+@@ -484,10 +485,13 @@ func (s *Server) handleContributeEffectiveModels(w http.ResponseWriter, r *http.
+ 	prs = enrichEffectiveModelPRs(prs, runs, artifact, pauses, now)
+ 	// A superseded PR and its replacement count as one PR (#24969).
+ 	prs, _ = foldGovernorPRModelSupersededChains(prs, actionable.PRs.Items)
++	source := s.modelStatsSourceFor(r.URL.Query(), runs)
++	prs, runs = source.apply(prs, runs, window, now)
+ 	qf := parseEffectiveModelsQueryFilter(r.URL.Query())
+ 	prs, runs = filterEffectiveModelPRsAndRuns(prs, runs, qf)
+ 	resp := aggregateContributeEffectiveModelsSuperseded(prs, runs, window, filter, sample, order, governorPRModelsSupersededKeys(prs, actionable.PRs.Items), now, attribution, opts)
+ 	resp.effectiveModelsQueryFilter = qf
++	resp.modelStatsSource = source
+ 	resp.Coverage = cov
+ 	annotateEffectiveModelRateIntervals(&resp)
+ 	w.Header().Set("Content-Type", "application/json")
+diff --git a/src/pkg/dashboard/contribute_landing.go b/src/pkg/dashboard/contribute_landing.go
+index 2872a2108a..3056f1d892 100644
+--- a/src/pkg/dashboard/contribute_landing.go
++++ b/src/pkg/dashboard/contribute_landing.go
+@@ -2557,8 +2557,8 @@ Contributors subscribe to labels (e.g. <code>nvidia</code>) so matching issues a
+   <button type="button" class="hv-btn btn-secondary btn-sm effective-chip" data-eff-halflife="30d" title="Each PR and run contributes 0.5^(age/30d) to the counts behind the score, so old records weigh less">30d half-life</button>
+   <span class="ops-filters__sep" aria-hidden="true"></span>
+   <button type="button" class="hv-btn btn-secondary btn-sm effective-chip active" data-eff-filter="all">All work</button>
+-  <button type="button" class="hv-btn btn-secondary btn-sm effective-chip" data-eff-filter="contributor">Contributor relays</button>
+-  <button type="button" class="hv-btn btn-secondary btn-sm effective-chip" data-eff-filter="hive">Hive agents</button>
++  <button type="button" class="hv-btn btn-secondary btn-sm effective-chip" data-eff-filter="contributor" title="Only pull requests that came from a contributor relay's run">Contributor relays</button>
++  <button type="button" class="hv-btn btn-secondary btn-sm effective-chip" data-eff-filter="hive" title="Only pull requests this hive's own agents opened">Hive agents</button>
+   <span class="ops-filters__sep" aria-hidden="true"></span>
+   <button type="button" class="hv-btn btn-secondary btn-sm effective-chip active" data-eff-sort="raw" title="Rank by the raw score">Raw</button>
+   <button type="button" class="hv-btn btn-secondary btn-sm effective-chip" data-eff-sort="adjusted" title="Rank by the score adjusted for how hard each model's tasks were">Difficulty-adjusted</button>
+@@ -3735,7 +3735,7 @@ function renderEffectiveVerdicts(d){
+ var effectiveVerdictSeq=0;
+ function loadEffectiveVerdicts(){
+   var seq=++effectiveVerdictSeq;
+-  fetch('/api/contribute/effective-models?window='+encodeURIComponent(effectiveModelsWindow)+'&view=summary').then(function(r){return r.json();}).then(function(d){if(seq===effectiveVerdictSeq)renderEffectiveVerdicts(d||{});}).catch(function(){if(seq===effectiveVerdictSeq)renderEffectiveVerdicts({});});
++  fetch('/api/contribute/effective-models?window='+encodeURIComponent(effectiveModelsWindow)+'&filter='+encodeURIComponent(effectiveModelsFilter)+'&view=summary').then(function(r){return r.json();}).then(function(d){if(seq===effectiveVerdictSeq)renderEffectiveVerdicts(d||{});}).catch(function(){if(seq===effectiveVerdictSeq)renderEffectiveVerdicts({});});
+ }
+ function loadEffectiveModels(){
+   effectiveModelsRequested=true;
+diff --git a/src/pkg/dashboard/model_stats_source.go b/src/pkg/dashboard/model_stats_source.go
+new file mode 100644
+index 0000000000..6160c6e24f
+--- /dev/null
++++ b/src/pkg/dashboard/model_stats_source.go
+@@ -0,0 +1,102 @@
++package dashboard
++
++import (
++	"net/url"
++	"sort"
++	"strings"
++	"time"
++
++	ghpkg "github.com/hivecommons/hive/pkg/github"
++)
++
++// Whose work the model statistics count: all work, the hive's own agents, or
++// contributor relays. ?filter=all|hive|contributor picks it for both PRs by
++// model (GET /api/governor/pr-models) and Most effective models (GET
++// /api/contribute/effective-models), in the tables and in the verdict summary.
++// With filter=hive, ?agent=<name> narrows it to one agent.
++//
++// A PR is a hive agent's when the relay's own record says it opened the PR for
++// an agent. No finished contributor run is not enough: people and contributor
++// relays also open PRs without one.
++
++const modelStatsHiveRule = " This view counts only the pull requests this hive's own agents opened, so models are compared with each other on the hive's own work. Those agents share one GitHub account, so the one-contributor rule does not apply."
++
++type modelStatsAgent struct {
++	Agent string `json:"agent"`
++	PRs   int    `json:"prs"`
++}
++
++type modelStatsSource struct {
++	Filter string `json:"filter"`
++	Agent  string `json:"agent,omitempty"`
++	// Agents lists every hive agent with PRs in the window, busiest first,
++	// whatever ?agent= picked. Only with filter=hive.
++	Agents []modelStatsAgent `json:"agents,omitempty"`
++
++	keep func(ghpkg.PullRequest) bool
++}
++
++// modelStatsSourceFor reads ?filter= and ?agent=. runs are the scored runs
++// that say which PRs a contributor run produced.
++func (s *Server) modelStatsSourceFor(q url.Values, runs []TaskRunRecord) modelStatsSource {
++	src := modelStatsSource{Filter: normalizeEffectiveModelsFilter(q.Get("filter"))}
++	if src.Filter == effectiveModelsFilterAll {
++		return src
++	}
++	contributorPRs := contributorPRKeysFromRuns(runs)
++	isContributor := func(pr ghpkg.PullRequest) bool {
++		return pr.OutsideQueue || contributorPRs[effectivePRKey(effectivePRRepo(pr), pr.Number)]
++	}
++	if src.Filter == effectiveModelsFilterContributor {
++		src.keep = isContributor
++		return src
++	}
++	src.Agent = strings.ToLower(strings.TrimSpace(q.Get("agent")))
++	opened := func(string, int) bool { return true }
++	if s != nil && s.deps != nil && s.deps.GHClient.HasRelayOpenedPRLookup() {
++		opened = s.deps.GHClient.RelayOpenedPR
++	}
++	src.keep = func(pr ghpkg.PullRequest) bool {
++		return !isContributor(pr) && opened(effectivePRRepo(pr), pr.Number)
++	}
++	return src
++}
++
++// apply keeps the PRs and runs of the source and, for the hive's own agents,
++// fills Agents from the PRs in window. Hive agents have no contributor runs.
++func (src *modelStatsSource) apply(prs []ghpkg.PullRequest, runs []TaskRunRecord, window string, now time.Time) ([]ghpkg.PullRequest, []TaskRunRecord) {
++	if src.keep == nil {
++		return prs, runs
++	}
++	cutoff := governorPRModelsCutoff(window, now)
++	counts := map[string]int{}
++	kept := make([]ghpkg.PullRequest, 0, len(prs))
++	for _, pr := range prs {
++		if !src.keep(pr) {
++			continue
++		}
++		if src.Filter == effectiveModelsFilterHive {
++			agent := strings.ToLower(ghpkg.NormalizeAttributionValue(pr.HiveAgent))
++			if pr.HiveAttributed && (cutoff.IsZero() || !pr.CreatedAt.Before(cutoff)) {
++				counts[agent]++
++			}
++			if src.Agent != "" && agent != src.Agent {
++				continue
++			}
++		}
++		kept = append(kept, pr)
++	}
++	if src.Filter != effectiveModelsFilterHive {
++		return kept, runs
++	}
++	for agent, n := range counts {
++		src.Agents = append(src.Agents, modelStatsAgent{Agent: agent, PRs: n})
++	}
++	sort.Slice(src.Agents, func(i, j int) bool {
++		if src.Agents[i].PRs != src.Agents[j].PRs {
++			return src.Agents[i].PRs > src.Agents[j].PRs
++		}
++		return src.Agents[i].Agent < src.Agents[j].Agent
++	})
++	return kept, nil
++}
+diff --git a/src/pkg/dashboard/static-src/js/governor-pr-models-sample.js b/src/pkg/dashboard/static-src/js/governor-pr-models-sample.js
+index 3d9c3e14ce..c0964a3482 100644
+--- a/src/pkg/dashboard/static-src/js/governor-pr-models-sample.js
++++ b/src/pkg/dashboard/static-src/js/governor-pr-models-sample.js
+@@ -49,7 +49,7 @@
+     // Query-string suffix for /api/governor/pr-models; empty when nothing is set.
+     function governorPRModelsSampleQuery() {
+       const s = govPRModelsSample;
+-      return (s.min ? `&min_sample=${s.min}` : '') + (s.basis ? `&sample_basis=${s.basis}` : '') + (s.group !== 'model' ? `&group_by=${s.group}` : '')
++      return governorPRModelsSourceQuery() + (s.min ? `&min_sample=${s.min}` : '') + (s.basis ? `&sample_basis=${s.basis}` : '') + (s.group !== 'model' ? `&group_by=${s.group}` : '')
+         + (s.rankBy !== 'success' ? `&rank_by=${s.rankBy}` : '')
+         + (s.halfLife === 'off' ? '&half_life=0' : (s.halfLife ? `&half_life=${s.halfLife}` : ''));
+     }
+@@ -131,7 +131,7 @@
+       const groupButtons = [['model', 'collapse', 'One row per model: every effort and run configuration rolled up'], ['model_effort_config', 'split', 'One row per model, reasoning effort and run configuration']].map(([v, label, help]) => `<button type="button" class="${s.group === v ? 'active' : ''}" aria-pressed="${s.group === v}" data-action="setGovernorPRModelsGroupBy" data-arg0="${v}" title="${help}">${label}</button>`).join('');
+       const rankButtons = [['success', 'success', 'Rank by the composite success score'], ['quality', 'quality', 'Success times one minus the Wilson upper bounds of the maintainer-edit and 14-day revert rates'], ['cost', 'cost', 'Success divided by tokens per merged PR; rows with unknown usage stay unranked']].map(([v, label, help]) => `<button type="button" class="${s.rankBy === v ? 'active' : ''}" aria-pressed="${s.rankBy === v}" data-action="setGovernorPRModelsRankBy" data-arg0="${v}" title="${help}">${label}</button>`).join('');
+       const halfLifeButtons = [['', 'default', 'Follow the hive\'s saved recency half-life default'], ['off', 'off', 'No recency weighting: every PR and run counts equally'], ...GOV_PR_MODELS_HALF_LIVES.map(v => [v, v, `Each PR and run contributes 0.5^(age/${v}) to the counts behind the score`])].map(([v, label, help]) => `<button type="button" class="${s.halfLife === v ? 'active' : ''}" aria-pressed="${s.halfLife === v}" data-action="setGovernorPRModelsHalfLife" data-arg0="${v}" title="${help}">${label === 'default' ? 'half-life default' : (label === 'off' ? 'half-life off' : `half-life ${label}`)}</button>`).join('');
+-      return `<div class="gov-pr-models-sample gov-pr-models-toggle" role="group" aria-label="Minimum sample and grouping">
++      return `${governorPRModelsSourceHtml()}<div class="gov-pr-models-sample gov-pr-models-toggle" role="group" aria-label="Minimum sample and grouping">
+         <label>min sample <select class="hv-btn btn-secondary btn-sm" data-change-action="setGovernorPRModelsMinSample" data-arg-types="v" aria-label="Minimum sample">${opts}</select></label>${customInput}
+         <span class="gov-pr-models-sample-group" role="group" aria-label="Sample basis">${basisButtons}</span>
+         <span class="gov-pr-models-sample-group" role="group" aria-label="Rows">${groupButtons}</span>
+diff --git a/src/pkg/dashboard/static-src/js/governor-pr-models-summary.js b/src/pkg/dashboard/static-src/js/governor-pr-models-summary.js
+index ba1dee96d6..55b93ba43b 100644
+--- a/src/pkg/dashboard/static-src/js/governor-pr-models-summary.js
++++ b/src/pkg/dashboard/static-src/js/governor-pr-models-summary.js
+@@ -2,7 +2,7 @@
+     // model (one row per canonical model, #24297) is Good, Mixed, Poor or Not enough data against this
+     // hive's baseline, with a one-line reason and at most five numbers. The
+     // server computes it (GET /api/governor/pr-models?view=summary, which
+-    // depends on the window only), so this view, Operations → Most effective
++    // depends on the window and the source below only), so this view, Operations → Most effective
+     // models and MCP pr_models_read show the same verdicts. The detailed
+     // table and its controls stay behind "Detailed analysis", unchanged; the
+     // choice lives in the page URL (?gov_pr_view=detailed).
+@@ -38,24 +38,79 @@
+       },
+     };
+ 
++    // Whose work the card counts: all work, the hive's own agents (one agent
++    // or all of them) or contributor relays. It applies to the summary and the
++    // detailed table, and stays in the page URL (?models_filter=, ?models_agent=).
++    const GOV_PR_MODEL_SOURCES = [
++      ['all', 'All work', 'Every pull request with a recorded model'],
++      ['hive', 'Hive agents', 'Only pull requests this hive’s own agents opened, so the ratings compare models on the hive’s own work'],
++      ['contributor', 'Contributor relays', 'Only pull requests that came from a contributor relay’s run'],
++    ];
++    let govPRModelsSource = (() => {
++      try {
++        const q = new URLSearchParams(window.location.search);
++        const filter = q.get('models_filter');
++        if (filter === 'hive') return { filter, agent: q.get('models_agent') || '' };
++        if (filter === 'contributor') return { filter, agent: '' };
++      } catch (_) { /* no URL: all work */ }
++      return { filter: 'all', agent: '' };
++    })();
++
++    function governorPRModelsSourceQuery() {
++      const { filter, agent } = govPRModelsSource;
++      return filter === 'all' ? '' : `&filter=${filter}${agent ? `&agent=${encodeURIComponent(agent)}` : ''}`;
++    }
++
++    function applyGovernorPRModelsSource(filter, agent) {
++      govPRModelsSource = { filter: filter === 'hive' || filter === 'contributor' ? filter : 'all', agent: filter === 'hive' ? String(agent || '') : '' };
++      try {
++        const u = new URL(window.location.href);
++        const { filter: f, agent: a } = govPRModelsSource;
++        if (f !== 'all') u.searchParams.set('models_filter', f); else u.searchParams.delete('models_filter');
++        if (a) u.searchParams.set('models_agent', a); else u.searchParams.delete('models_agent');
++        window.history.replaceState(window.history.state, '', u.toString());
++      } catch (_) { /* the view still switches */ }
++      govPRModelsData = null; // never show the previous source's table under the new button
++      renderGovernorFromLastStatus();
++      loadGovernorPRModelsSummary(true, govPRModelsWindow);
++      return loadGovernorPRModels(true, govPRModelsWindow);
++    }
++    function setGovernorPRModelsSource(filter) { return applyGovernorPRModelsSource(filter, ''); }
++    window.setGovernorPRModelsSource = setGovernorPRModelsSource;
++    function setGovernorPRModelsAgent(agent) { return applyGovernorPRModelsSource('hive', agent); }
++    window.setGovernorPRModelsAgent = setGovernorPRModelsAgent;
++
++    function governorPRModelsSourceHtml() {
++      const { filter, agent } = govPRModelsSource;
++      const buttons = GOV_PR_MODEL_SOURCES.map(([v, label, help]) => `<button type="button" class="${filter === v ? 'active' : ''}" aria-pressed="${filter === v}" data-ux-tier="beginner" data-action="setGovernorPRModelsSource" data-arg0="${v}" title="${escapeHtml(help)}">${label}</button>`).join('');
++      let agents = '';
++      if (filter === 'hive') {
++        const list = Array.isArray(govPRModelsSummaryData?.agents) ? govPRModelsSummaryData.agents : [];
++        const known = !agent || list.some(a => a.agent === agent) ? list : [{ agent, prs: 0 }, ...list];
++        agents = `<label>agent <select class="hv-btn btn-secondary btn-sm" data-ux-tier="beginner" data-change-action="setGovernorPRModelsAgent" data-arg-types="v" aria-label="Hive agent"><option value="">All agents</option>${known.map(a => `<option value="${escapeHtml(a.agent)}"${a.agent === agent ? ' selected' : ''}>${escapeHtml(a.agent)} (${Number(a.prs) || 0} PRs)</option>`).join('')}</select></label>`;
++      }
++      return `<div class="gov-pr-models-sample gov-pr-models-toggle" role="group" aria-label="Whose work">${buttons}${agents}</div>`;
++    }
++
+     async function loadGovernorPRModelsSummary(force, windowName = govPRModelsWindow) {
+       const requestedWindow = normalizeGovernorPRModelsWindowName(windowName);
+       if (govPRModelsSummaryLoading) return;
+-      if (!force && govPRModelsSummaryData && govPRModelsSummaryData.window === requestedWindow) return;
++      const source = governorPRModelsSourceQuery();
++      if (!force && govPRModelsSummaryData && govPRModelsSummaryData.window === requestedWindow && govPRModelsSummaryData._source === source) return;
+       govPRModelsSummaryLoading = true;
+       try {
+-        const res = await fetch(`/api/governor/pr-models?window=${encodeURIComponent(requestedWindow)}&view=summary`);
++        const res = await fetch(`/api/governor/pr-models?window=${encodeURIComponent(requestedWindow)}${source}&view=summary`);
+         if (res.ok) {
+           const data = await res.json();
+-          govPRModelsSummaryData = { ...data, window: data?.window || requestedWindow };
++          govPRModelsSummaryData = { ...data, window: data?.window || requestedWindow, _source: source };
+         }
+       } catch (_) {
+-        govPRModelsSummaryData = { window: requestedWindow, rows: [], columns: [], counts: {} };
++        govPRModelsSummaryData = { window: requestedWindow, rows: [], columns: [], counts: {}, _source: source };
+       } finally {
+         govPRModelsSummaryLoading = false;
+         renderGovernorFromLastStatus();
+       }
+-      if (govPRModelsWindow !== requestedWindow) loadGovernorPRModelsSummary(true, govPRModelsWindow);
++      if (govPRModelsWindow !== requestedWindow || governorPRModelsSourceQuery() !== source) loadGovernorPRModelsSummary(true, govPRModelsWindow);
+     }
+ 
+     function setGovernorPRModelsDetailed(on) {
+@@ -129,7 +184,7 @@
+ 
+     function governorPRModelsSummaryCurrent() {
+       const d = govPRModelsSummaryData;
+-      return d && d.window === govPRModelsWindow ? d : null;
++      return d && d.window === govPRModelsWindow && (d._source || '') === governorPRModelsSourceQuery() ? d : null;
+     }
+ 
+     function governorPRModelsSummaryBaselineHtml(d) {
+@@ -141,6 +196,10 @@
+     }
+ 
+     function governorPRModelsSummaryHtml() {
++      return governorPRModelsSourceHtml() + governorPRModelsVerdictsHtml();
++    }
++
++    function governorPRModelsVerdictsHtml() {
+       const d = governorPRModelsSummaryCurrent();
+       if (!d) return '<div class="gov-pr-models-empty">Loading verdicts…</div>';
+       const rows = Array.isArray(d.rows) ? d.rows : [];
+@@ -190,7 +249,7 @@
+         }).join('');
+         return `<div class="gov-pr-verdict-group verdict-${verdict}"><div class="gov-pr-verdict-head" title="${escapeHtml(help)}">${escapeHtml(label)} · ${inGroup.length}</div>${items}</div>`;
+       }).join('');
+-      const sampleRule = `Each model is one row, whatever harness, effort or setup ran it; a model is judged once it has ${minMerged} merged PRs${d.min_runs ? ` and ${d.min_runs} runs` : ''}; one that rests on a single contributor is never listed as Good.`;
++      const sampleRule = `Each model is one row, whatever harness, effort or setup ran it; a model is judged once it has ${minMerged} merged PRs${d.min_runs ? ` and ${d.min_runs} runs` : ''}${d.filter === 'hive' ? '' : '; one that rests on a single contributor is never listed as Good'}.`;
+       const baselineNote = 'Each model is compared with how the other models did in the same repos over the same period (the baseline). Failed and rework runs are compared across the whole hive, not per repo. Some repos are stricter than others, so a rate like “70% on the first try” means little by itself. The comparison shows whether a model does better or worse than you would normally get here.';
+       return `<div class="gov-pr-verdicts"><div class="gov-pr-model-sub gov-pr-model-sub-spaced">${escapeHtml(baselineNote)}</div>${head}${groups}${governorPRModelsContributorComparisonHtml(d)}
+         <div class="gov-pr-model-sub gov-pr-model-sub-spaced">${escapeHtml(sampleRule)} Click a row for its detailed analysis. <a href="https://github.com/hivecommons/hive/blob/v6/docs/model-rankings.md#verdicts-good-mixed-poor-not-enough-data" target="_blank" rel="noopener">How verdicts work</a></div>
+diff --git a/src/pkg/dashboard/static-src/js/governor-view.js b/src/pkg/dashboard/static-src/js/governor-view.js
+index f7e597bde4..f970cc81cd 100644
+--- a/src/pkg/dashboard/static-src/js/governor-view.js
++++ b/src/pkg/dashboard/static-src/js/governor-view.js
+@@ -601,7 +601,7 @@
+     window.setGovernorPRModelsColumnSort = setGovernorPRModelsColumnSort;
+ 
+     function governorPRModelPRsKey(windowName, model) {
+-      return `${normalizeGovernorPRModelsWindowName(windowName)}\u0000${model}`;
++      return `${normalizeGovernorPRModelsWindowName(windowName)}${governorPRModelsSourceQuery()}\u0000${model}`;
+     }
+ 
+     async function loadGovernorPRModelPRs(model, windowName = govPRModelsWindow) {
+@@ -610,7 +610,7 @@
+       if (govPRModelPRsLoading[key] || govPRModelPRsCache[key]) return;
+       govPRModelPRsLoading[key] = true;
+       try {
+-        const res = await fetch(`/api/governor/pr-models?window=${encodeURIComponent(requestedWindow)}&model=${encodeURIComponent(model)}`);
++        const res = await fetch(`/api/governor/pr-models?window=${encodeURIComponent(requestedWindow)}${governorPRModelsSourceQuery()}&model=${encodeURIComponent(model)}`);
+         const data = res.ok ? await res.json() : null;
+         govPRModelPRsCache[key] = data && Array.isArray(data.prs)
+           ? { prs: data.prs, truncated: !!data.prs_truncated }
+diff --git a/src/pkg/dashboard/static/index.html b/src/pkg/dashboard/static/index.html
+index 1e54616d84..af98d62a09 100644
+--- a/src/pkg/dashboard/static/index.html
++++ b/src/pkg/dashboard/static/index.html
+@@ -48169,7 +48169,7 @@ next kick: ${agentCollapsedTimestampDetail(nextMs, a && (a.nextKickAt || a.nextK
+     // Query-string suffix for /api/governor/pr-models; empty when nothing is set.
+     function governorPRModelsSampleQuery() {
+       const s = govPRModelsSample;
+-      return (s.min ? `&min_sample=${s.min}` : '') + (s.basis ? `&sample_basis=${s.basis}` : '') + (s.group !== 'model' ? `&group_by=${s.group}` : '')
++      return governorPRModelsSourceQuery() + (s.min ? `&min_sample=${s.min}` : '') + (s.basis ? `&sample_basis=${s.basis}` : '') + (s.group !== 'model' ? `&group_by=${s.group}` : '')
+         + (s.rankBy !== 'success' ? `&rank_by=${s.rankBy}` : '')
+         + (s.halfLife === 'off' ? '&half_life=0' : (s.halfLife ? `&half_life=${s.halfLife}` : ''));
+     }
+@@ -48251,7 +48251,7 @@ next kick: ${agentCollapsedTimestampDetail(nextMs, a && (a.nextKickAt || a.nextK
+       const groupButtons = [['model', 'collapse', 'One row per model: every effort and run configuration rolled up'], ['model_effort_config', 'split', 'One row per model, reasoning effort and run configuration']].map(([v, label, help]) => `<button type="button" class="${s.group === v ? 'active' : ''}" aria-pressed="${s.group === v}" data-action="setGovernorPRModelsGroupBy" data-arg0="${v}" title="${help}">${label}</button>`).join('');
+       const rankButtons = [['success', 'success', 'Rank by the composite success score'], ['quality', 'quality', 'Success times one minus the Wilson upper bounds of the maintainer-edit and 14-day revert rates'], ['cost', 'cost', 'Success divided by tokens per merged PR; rows with unknown usage stay unranked']].map(([v, label, help]) => `<button type="button" class="${s.rankBy === v ? 'active' : ''}" aria-pressed="${s.rankBy === v}" data-action="setGovernorPRModelsRankBy" data-arg0="${v}" title="${help}">${label}</button>`).join('');
+       const halfLifeButtons = [['', 'default', 'Follow the hive\'s saved recency half-life default'], ['off', 'off', 'No recency weighting: every PR and run counts equally'], ...GOV_PR_MODELS_HALF_LIVES.map(v => [v, v, `Each PR and run contributes 0.5^(age/${v}) to the counts behind the score`])].map(([v, label, help]) => `<button type="button" class="${s.halfLife === v ? 'active' : ''}" aria-pressed="${s.halfLife === v}" data-action="setGovernorPRModelsHalfLife" data-arg0="${v}" title="${help}">${label === 'default' ? 'half-life default' : (label === 'off' ? 'half-life off' : `half-life ${label}`)}</button>`).join('');
+-      return `<div class="gov-pr-models-sample gov-pr-models-toggle" role="group" aria-label="Minimum sample and grouping">
++      return `${governorPRModelsSourceHtml()}<div class="gov-pr-models-sample gov-pr-models-toggle" role="group" aria-label="Minimum sample and grouping">
+         <label>min sample <select class="hv-btn btn-secondary btn-sm" data-change-action="setGovernorPRModelsMinSample" data-arg-types="v" aria-label="Minimum sample">${opts}</select></label>${customInput}
+         <span class="gov-pr-models-sample-group" role="group" aria-label="Sample basis">${basisButtons}</span>
+         <span class="gov-pr-models-sample-group" role="group" aria-label="Rows">${groupButtons}</span>
+@@ -48278,7 +48278,7 @@ next kick: ${agentCollapsedTimestampDetail(nextMs, a && (a.nextKickAt || a.nextK
+     // model (one row per canonical model, #24297) is Good, Mixed, Poor or Not enough data against this
+     // hive's baseline, with a one-line reason and at most five numbers. The
+     // server computes it (GET /api/governor/pr-models?view=summary, which
+-    // depends on the window only), so this view, Operations → Most effective
++    // depends on the window and the source below only), so this view, Operations → Most effective
+     // models and MCP pr_models_read show the same verdicts. The detailed
+     // table and its controls stay behind "Detailed analysis", unchanged; the
+     // choice lives in the page URL (?gov_pr_view=detailed).
+@@ -48314,24 +48314,79 @@ next kick: ${agentCollapsedTimestampDetail(nextMs, a && (a.nextKickAt || a.nextK
+       },
+     };
+ 
++    // Whose work the card counts: all work, the hive's own agents (one agent
++    // or all of them) or contributor relays. It applies to the summary and the
++    // detailed table, and stays in the page URL (?models_filter=, ?models_agent=).
++    const GOV_PR_MODEL_SOURCES = [
++      ['all', 'All work', 'Every pull request with a recorded model'],
++      ['hive', 'Hive agents', 'Only pull requests this hive’s own agents opened, so the ratings compare models on the hive’s own work'],
++      ['contributor', 'Contributor relays', 'Only pull requests that came from a contributor relay’s run'],
++    ];
++    let govPRModelsSource = (() => {
++      try {
++        const q = new URLSearchParams(window.location.search);
++        const filter = q.get('models_filter');
++        if (filter === 'hive') return { filter, agent: q.get('models_agent') || '' };
++        if (filter === 'contributor') return { filter, agent: '' };
++      } catch (_) { /* no URL: all work */ }
++      return { filter: 'all', agent: '' };
++    })();
++
++    function governorPRModelsSourceQuery() {
++      const { filter, agent } = govPRModelsSource;
++      return filter === 'all' ? '' : `&filter=${filter}${agent ? `&agent=${encodeURIComponent(agent)}` : ''}`;
++    }
++
++    function applyGovernorPRModelsSource(filter, agent) {
++      govPRModelsSource = { filter: filter === 'hive' || filter === 'contributor' ? filter : 'all', agent: filter === 'hive' ? String(agent || '') : '' };
++      try {
++        const u = new URL(window.location.href);
++        const { filter: f, agent: a } = govPRModelsSource;
++        if (f !== 'all') u.searchParams.set('models_filter', f); else u.searchParams.delete('models_filter');
++        if (a) u.searchParams.set('models_agent', a); else u.searchParams.delete('models_agent');
++        window.history.replaceState(window.history.state, '', u.toString());
++      } catch (_) { /* the view still switches */ }
++      govPRModelsData = null; // never show the previous source's table under the new button
++      renderGovernorFromLastStatus();
++      loadGovernorPRModelsSummary(true, govPRModelsWindow);
++      return loadGovernorPRModels(true, govPRModelsWindow);
++    }
++    function setGovernorPRModelsSource(filter) { return applyGovernorPRModelsSource(filter, ''); }
++    window.setGovernorPRModelsSource = setGovernorPRModelsSource;
++    function setGovernorPRModelsAgent(agent) { return applyGovernorPRModelsSource('hive', agent); }
++    window.setGovernorPRModelsAgent = setGovernorPRModelsAgent;
++
++    function governorPRModelsSourceHtml() {
++      const { filter, agent } = govPRModelsSource;
++      const buttons = GOV_PR_MODEL_SOURCES.map(([v, label, help]) => `<button type="button" class="${filter === v ? 'active' : ''}" aria-pressed="${filter === v}" data-ux-tier="beginner" data-action="setGovernorPRModelsSource" data-arg0="${v}" title="${escapeHtml(help)}">${label}</button>`).join('');
++      let agents = '';
++      if (filter === 'hive') {
++        const list = Array.isArray(govPRModelsSummaryData?.agents) ? govPRModelsSummaryData.agents : [];
++        const known = !agent || list.some(a => a.agent === agent) ? list : [{ agent, prs: 0 }, ...list];
++        agents = `<label>agent <select class="hv-btn btn-secondary btn-sm" data-ux-tier="beginner" data-change-action="setGovernorPRModelsAgent" data-arg-types="v" aria-label="Hive agent"><option value="">All agents</option>${known.map(a => `<option value="${escapeHtml(a.agent)}"${a.agent === agent ? ' selected' : ''}>${escapeHtml(a.agent)} (${Number(a.prs) || 0} PRs)</option>`).join('')}</select></label>`;
++      }
++      return `<div class="gov-pr-models-sample gov-pr-models-toggle" role="group" aria-label="Whose work">${buttons}${agents}</div>`;
++    }
++
+     async function loadGovernorPRModelsSummary(force, windowName = govPRModelsWindow) {
+       const requestedWindow = normalizeGovernorPRModelsWindowName(windowName);
+       if (govPRModelsSummaryLoading) return;
+-      if (!force && govPRModelsSummaryData && govPRModelsSummaryData.window === requestedWindow) return;
++      const source = governorPRModelsSourceQuery();
++      if (!force && govPRModelsSummaryData && govPRModelsSummaryData.window === requestedWindow && govPRModelsSummaryData._source === source) return;
+       govPRModelsSummaryLoading = true;
+       try {
+-        const res = await fetch(`/api/governor/pr-models?window=${encodeURIComponent(requestedWindow)}&view=summary`);
++        const res = await fetch(`/api/governor/pr-models?window=${encodeURIComponent(requestedWindow)}${source}&view=summary`);
+         if (res.ok) {
+           const data = await res.json();
+-          govPRModelsSummaryData = { ...data, window: data?.window || requestedWindow };
++          govPRModelsSummaryData = { ...data, window: data?.window || requestedWindow, _source: source };
+         }
+       } catch (_) {
+-        govPRModelsSummaryData = { window: requestedWindow, rows: [], columns: [], counts: {} };
++        govPRModelsSummaryData = { window: requestedWindow, rows: [], columns: [], counts: {}, _source: source };
+       } finally {
+         govPRModelsSummaryLoading = false;
+         renderGovernorFromLastStatus();
+       }
+-      if (govPRModelsWindow !== requestedWindow) loadGovernorPRModelsSummary(true, govPRModelsWindow);
++      if (govPRModelsWindow !== requestedWindow || governorPRModelsSourceQuery() !== source) loadGovernorPRModelsSummary(true, govPRModelsWindow);
+     }
+ 
+     function setGovernorPRModelsDetailed(on) {
+@@ -48405,7 +48460,7 @@ next kick: ${agentCollapsedTimestampDetail(nextMs, a && (a.nextKickAt || a.nextK
+ 
+     function governorPRModelsSummaryCurrent() {
+       const d = govPRModelsSummaryData;
+-      return d && d.window === govPRModelsWindow ? d : null;
++      return d && d.window === govPRModelsWindow && (d._source || '') === governorPRModelsSourceQuery() ? d : null;
+     }
+ 
+     function governorPRModelsSummaryBaselineHtml(d) {
+@@ -48417,6 +48472,10 @@ next kick: ${agentCollapsedTimestampDetail(nextMs, a && (a.nextKickAt || a.nextK
+     }
+ 
+     function governorPRModelsSummaryHtml() {
++      return governorPRModelsSourceHtml() + governorPRModelsVerdictsHtml();
++    }
++
++    function governorPRModelsVerdictsHtml() {
+       const d = governorPRModelsSummaryCurrent();
+       if (!d) return '<div class="gov-pr-models-empty">Loading verdicts…</div>';
+       const rows = Array.isArray(d.rows) ? d.rows : [];
+@@ -48466,7 +48525,7 @@ next kick: ${agentCollapsedTimestampDetail(nextMs, a && (a.nextKickAt || a.nextK
+         }).join('');
+         return `<div class="gov-pr-verdict-group verdict-${verdict}"><div class="gov-pr-verdict-head" title="${escapeHtml(help)}">${escapeHtml(label)} · ${inGroup.length}</div>${items}</div>`;
+       }).join('');
+-      const sampleRule = `Each model is one row, whatever harness, effort or setup ran it; a model is judged once it has ${minMerged} merged PRs${d.min_runs ? ` and ${d.min_runs} runs` : ''}; one that rests on a single contributor is never listed as Good.`;
++      const sampleRule = `Each model is one row, whatever harness, effort or setup ran it; a model is judged once it has ${minMerged} merged PRs${d.min_runs ? ` and ${d.min_runs} runs` : ''}${d.filter === 'hive' ? '' : '; one that rests on a single contributor is never listed as Good'}.`;
+       const baselineNote = 'Each model is compared with how the other models did in the same repos over the same period (the baseline). Failed and rework runs are compared across the whole hive, not per repo. Some repos are stricter than others, so a rate like “70% on the first try” means little by itself. The comparison shows whether a model does better or worse than you would normally get here.';
+       return `<div class="gov-pr-verdicts"><div class="gov-pr-model-sub gov-pr-model-sub-spaced">${escapeHtml(baselineNote)}</div>${head}${groups}${governorPRModelsContributorComparisonHtml(d)}
+         <div class="gov-pr-model-sub gov-pr-model-sub-spaced">${escapeHtml(sampleRule)} Click a row for its detailed analysis. <a href="https://github.com/hivecommons/hive/blob/v6/docs/model-rankings.md#verdicts-good-mixed-poor-not-enough-data" target="_blank" rel="noopener">How verdicts work</a></div>
+@@ -49108,7 +49167,7 @@ next kick: ${agentCollapsedTimestampDetail(nextMs, a && (a.nextKickAt || a.nextK
+     window.setGovernorPRModelsColumnSort = setGovernorPRModelsColumnSort;
+ 
+     function governorPRModelPRsKey(windowName, model) {
+-      return `${normalizeGovernorPRModelsWindowName(windowName)}\u0000${model}`;
++      return `${normalizeGovernorPRModelsWindowName(windowName)}${governorPRModelsSourceQuery()}\u0000${model}`;
+     }
+ 
+     async function loadGovernorPRModelPRs(model, windowName = govPRModelsWindow) {
+@@ -49117,7 +49176,7 @@ next kick: ${agentCollapsedTimestampDetail(nextMs, a && (a.nextKickAt || a.nextK
+       if (govPRModelPRsLoading[key] || govPRModelPRsCache[key]) return;
+       govPRModelPRsLoading[key] = true;
+       try {
+-        const res = await fetch(`/api/governor/pr-models?window=${encodeURIComponent(requestedWindow)}&model=${encodeURIComponent(model)}`);
++        const res = await fetch(`/api/governor/pr-models?window=${encodeURIComponent(requestedWindow)}${governorPRModelsSourceQuery()}&model=${encodeURIComponent(model)}`);
+         const data = res.ok ? await res.json() : null;
+         govPRModelPRsCache[key] = data && Array.isArray(data.prs)
+           ? { prs: data.prs, truncated: !!data.prs_truncated }
+diff --git a/src/pkg/github/pr_request_person_base.go b/src/pkg/github/pr_request_person_base.go
+index 8aa5146e75..7f6b38a3ed 100644
+--- a/src/pkg/github/pr_request_person_base.go
++++ b/src/pkg/github/pr_request_person_base.go
+@@ -74,6 +74,11 @@ func (c *Client) SetRelayOpenedPRLookup(fn RelayOpenedPRLookup) {
+ 	c.relayOpenedPR.Store(&fn)
+ }
+ 
++// HasRelayOpenedPRLookup reports whether a relay record is installed.
++func (c *Client) HasRelayOpenedPRLookup() bool {
++	return c != nil && c.relayOpenedPR.Load() != nil
++}
++
+ // RelayOpenedPR reports whether the installed relay record says the relay
+ // itself opened repo#number for a lane. With no lookup installed it is
+ // false. Active stacking reads it to trust a relay-opened prerequisite PR
